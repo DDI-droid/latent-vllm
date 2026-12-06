@@ -1,5 +1,5 @@
 from collections import deque
-import xxhash
+import hashlib
 import numpy as np
 
 from nanovllm.engine.sequence import Sequence
@@ -34,11 +34,11 @@ class BlockManager:
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
-        h = xxhash.xxh64()
+        h = hashlib.blake2b(digest_size=8)
         if prefix != -1:
             h.update(prefix.to_bytes(8, "little"))
         h.update(np.array(token_ids).tobytes())
-        return h.intdigest()
+        return int.from_bytes(h.digest(), "little")
 
     def _allocate_block(self) -> int:
         block_id = self.free_block_ids.popleft()
