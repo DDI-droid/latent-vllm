@@ -73,9 +73,10 @@ def expected_latent(prompt, sp, p_eos, script=None):
 class FakeLatentRunner:
     """ModelRunner.run's contract: a row in latent mode stores its (realigned) hidden state at latent_buf[block
     of its last computed position]; a row whose last token is LATENT_TOKEN reads latent_buf[block of its previous
-    position]; rows in latent mode are sampled only if they have latent_until. Every stored value is tagged with
-    the sequence and position that produced it, so a collision or a stale read fails. With a script, the token
-    decided at the position after k inputs past the prompt is script[k]."""
+    position]; rows in latent mode are sampled only if they have latent_until, and rows whose next input is a forced
+    latent_suffix token are not sampled. Every stored value is tagged with the sequence and position that produced
+    it, so a collision or a stale read fails. With a script, the token decided at the position after k inputs past
+    the prompt is script[k]."""
 
     def __init__(self, p_eos=0.0, script=None):
         self.p_eos, self.script = p_eos, script
@@ -110,7 +111,7 @@ class FakeLatentRunner:
             inputs = [latent_input(next(fed)) if t == LATENT_TOKEN else t for t in seq.token_ids[:end]]
             assert next(fed, None) is None, "each latent position takes exactly one fed-back hidden state"
             h = hidden(inputs)
-            if not seq.in_latent_mode or seq.latent_until:
+            if seq.needs_logits:
                 token_id = self.script[end - seq.num_prompt_tokens] if self.script else model_token(h, self.p_eos)
             else:
                 token_id = LATENT_TOKEN

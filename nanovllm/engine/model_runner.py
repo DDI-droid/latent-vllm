@@ -279,9 +279,10 @@ class ModelRunner:
         input_ids, positions, latent_in, latent_out = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         hidden_states = self.run_model(input_ids, positions, is_prefill, latent_in, latent_out)
         reset_context()    # so compute_logits takes hidden_states as they are: one row per sequence
-        # Rows in latent mode have stored their next input; they need logits only to look for latent_until.
-        sampled = [i for i, seq in enumerate(seqs) if not seq.in_latent_mode or seq.latent_until]
-        if not sampled:    # all latent steps: no lm_head, no sampler, no host sync
+        # Rows in latent mode have stored their next input; they need logits only to look for latent_until. Rows whose
+        # next input is a forced latent_suffix token need none either.
+        sampled = [i for i, seq in enumerate(seqs) if seq.needs_logits]
+        if not sampled:    # all latent steps or forced tokens: no lm_head, no sampler, no host sync
             return [LATENT_TOKEN] * len(seqs) if self.rank == 0 else None
         if len(sampled) < len(seqs):
             hidden_states = hidden_states[torch.tensor(sampled, pin_memory=True).cuda(non_blocking=True)]
