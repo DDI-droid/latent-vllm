@@ -72,6 +72,12 @@ class Sequence:
         return not self.latent_stopped and self.num_latent_tokens < self.latent_steps
 
     @property
+    def needs_logits(self):    # the token decoded now is used: at a latent step only to look for latent_until,
+        if self.in_latent_mode:    # and not at all where a forced latent_suffix token is the next input
+            return bool(self.latent_until)
+        return self.latent_stopped or self.num_forced_tokens >= len(self.latent_suffix)
+
+    @property
     def num_blocks(self):
         return (self.num_tokens + self.block_size - 1) // self.block_size
 
@@ -110,12 +116,12 @@ class Sequence:
         last_state = self.last_token if not self.is_prefill else self.token_ids
         return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
                 self.group_id, self.stream_idx, self.decode_step, self.latent_steps, self.latent_until,
-                self.num_latent_tokens, self.latent_stopped, last_state)
+                self.num_latent_tokens, self.latent_stopped, self.latent_suffix, self.num_forced_tokens, last_state)
 
     def __setstate__(self, state):
         (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
          self.group_id, self.stream_idx, self.decode_step, self.latent_steps, self.latent_until,
-         self.num_latent_tokens, self.latent_stopped, last_state) = state
+         self.num_latent_tokens, self.latent_stopped, self.latent_suffix, self.num_forced_tokens, last_state) = state
         if isinstance(last_state, list):
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]
