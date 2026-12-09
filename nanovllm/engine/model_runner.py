@@ -1,5 +1,4 @@
 import pickle
-import tempfile
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -24,11 +23,8 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        if self.world_size == 1:    # file rendezvous: no TCP port is opened
-            init_method = "file://" + tempfile.NamedTemporaryFile(prefix="nanovllm_dist_", delete=False).name
-        else:
-            init_method = "tcp://localhost:2333"
-        dist.init_process_group("nccl", init_method, world_size=self.world_size, rank=rank)
+        if self.world_size > 1:    # one GPU needs no process group (and NCCL does not exist on Windows)
+            dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
@@ -61,7 +57,8 @@ class ModelRunner:
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
     def loop(self):
         while True:
