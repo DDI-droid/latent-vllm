@@ -55,7 +55,7 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
-    def can_allocate(self, seq: Sequence) -> int:
+    def can_allocate(self, seq: Sequence, num_reserved_blocks: int = 0) -> int:
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
@@ -68,7 +68,7 @@ class BlockManager:
             num_cached_blocks += 1
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
-        if len(self.free_block_ids) < num_new_blocks:
+        if len(self.free_block_ids) < num_new_blocks + num_reserved_blocks:
             return -1
         return num_cached_blocks
 
@@ -100,8 +100,8 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
-    def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+    def can_append(self, *seqs: Sequence) -> bool:
+        return len(self.free_block_ids) >= sum(len(seq) % self.block_size == 1 for seq in seqs)
 
     def may_append(self, seq: Sequence):
         if len(seq) % self.block_size == 1:
