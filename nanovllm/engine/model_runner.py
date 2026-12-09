@@ -5,7 +5,7 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
-from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.sequence import Sequence, LATENT_TOKEN
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
@@ -32,6 +32,7 @@ class ModelRunner:
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+        self.init_latent_realign()
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -89,6 +90,26 @@ class ModelRunner:
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
         return method(*args)
+
+    def init_latent_realign(self):
+        """A latent step's input is the post-norm hidden state h of the previous position, realigned as in
+        LatentMAS: e = h, or e = h @ W with "matrix", then rescaled to the mean row norm of the input embedding E.
+        W = solve(U^T U + 1e-5 I, U^T E) in fp32, with U the lm_head weight."""
+        self.latent_inputs = {}    # seq_id -> input embedding of its next latent step
+        E = self.model.model.embed_tokens.weight.float()
+        self.latent_target_norm = E.norm(dim=1).mean()
+        self.latent_W = None
+        if self.config.latent_realign == "matrix":
+            U = self.model.lm_head.weight.float()
+            I = torch.eye(E.size(1), dtype=torch.float32)
+            self.latent_W = torch.linalg.solve(U.T @ U + 1e-5 * I, U.T @ E)
+
+    def realign(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        e = hidden_states.float()
+        if self.latent_W is not None:
+            e = e @ self.latent_W
+        e = e * (self.latent_target_norm / e.norm(dim=-1, keepdim=True).clamp_min(1e-6))
+        return e.to(hidden_states.dtype)
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -177,7 +198,7 @@ class ModelRunner:
         slot_mapping = []
         context_lens = []
         for seq in seqs:
-            input_ids.append(seq.last_token)
+            input_ids.append(max(seq.last_token, 0))    # a latent row's embedding is replaced in run_model
             positions.append(len(seq) - 1)
             context_lens.append(len(seq))
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
@@ -199,15 +220,22 @@ class ModelRunner:
         return temperatures, top_ks, top_ps
 
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool,
+                  latent_rows: list[int], latent_embeds: torch.Tensor | None) -> torch.Tensor:
+        """Returns the post-norm hidden state of the last position of each sequence."""
+        if is_prefill:
+            return self.model(input_ids, positions)[get_context().cu_seqlens_q[1:] - 1]
+        inputs_embeds = self.model.model.embed_tokens(input_ids)    # outside the CUDA graph
+        if latent_rows:
+            inputs_embeds[latent_rows] = latent_embeds
+        if self.enforce_eager or input_ids.size(0) > 512:
+            return self.model(None, positions, inputs_embeds)
         else:
             bs = input_ids.size(0)
             context = get_context()
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
             graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
+            graph_vars["inputs_embeds"][:bs] = inputs_embeds
             graph_vars["positions"][:bs] = positions
             graph_vars["slot_mapping"].fill_(-1)
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
@@ -215,15 +243,30 @@ class ModelRunner:
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            return graph_vars["outputs"][:bs]
 
+    @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        sample_args = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, *sample_args).tolist() if self.rank == 0 else None
-        reset_context()
-        return token_ids
+        latent_rows = [] if is_prefill else [i for i, seq in enumerate(seqs) if seq.last_token == LATENT_TOKEN]
+        latent_embeds = torch.stack([self.latent_inputs.pop(seqs[i].seq_id) for i in latent_rows]) if latent_rows else None
+        hidden_states = self.run_model(input_ids, positions, is_prefill, latent_rows, latent_embeds)
+        reset_context()    # so compute_logits takes hidden_states as they are: one row per sequence
+        # A row in latent mode feeds back its realigned hidden state; it is sampled only to look for latent_until.
+        sampled = [i for i, seq in enumerate(seqs) if not seq.in_latent_mode or seq.latent_until]
+        token_ids = [LATENT_TOKEN] * len(seqs)
+        if sampled:
+            logits = self.model.compute_logits(hidden_states if len(sampled) == len(seqs) else hidden_states[sampled])
+            if self.rank == 0:
+                sample_args = self.prepare_sample([seqs[i] for i in sampled])
+                for i, token_id in zip(sampled, self.sampler(logits, *sample_args).tolist()):
+                    token_ids[i] = token_id
+        latent = [i for i, seq in enumerate(seqs) if seq.in_latent_mode and token_ids[i] not in seq.latent_until
+                  and seq.num_cached_tokens + seq.num_scheduled_tokens == len(seq)]    # not a non-final prefill chunk
+        if latent:
+            for i, embed in zip(latent, self.realign(hidden_states[latent])):
+                self.latent_inputs[seqs[i].seq_id] = embed
+        return token_ids if self.rank == 0 else None
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -231,7 +274,7 @@ class ModelRunner:
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
-        input_ids = torch.zeros(max_bs, dtype=torch.int64)
+        inputs_embeds = torch.zeros(max_bs, hf_config.hidden_size)
         positions = torch.zeros(max_bs, dtype=torch.int64)
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
@@ -244,9 +287,9 @@ class ModelRunner:
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+            outputs[:bs] = self.model(None, positions[:bs], inputs_embeds[:bs])    # warmup
             with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
+                outputs[:bs] = self.model(None, positions[:bs], inputs_embeds[:bs])    # capture
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
             self.graphs[bs] = graph
@@ -254,7 +297,7 @@ class ModelRunner:
             reset_context()
 
         self.graph_vars = dict(
-            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
             positions=positions,
             slot_mapping=slot_mapping,
             context_lens=context_lens,

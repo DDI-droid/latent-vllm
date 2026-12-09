@@ -44,6 +44,7 @@ class LLMEngine:
         self.add_group([prompt], sampling_params)
 
     def add_group(self, prompts: list[str] | list[list[int]], sampling_params: SamplingParams) -> list[int]:
+        assert not (sampling_params.latent_steps and self.ps), "latent steps need tensor_parallel_size 1"
         seqs = [Sequence(self.tokenizer.encode(p) if isinstance(p, str) else p, sampling_params) for p in prompts]
         self.scheduler.add_group(seqs)
         return [seq.seq_id for seq in seqs]
@@ -53,8 +54,13 @@ class LLMEngine:
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         finished_groups = self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for group in finished_groups for seq in group.seqs]
+        outputs = [(seq.seq_id, self.output(seq)) for group in finished_groups for seq in group.seqs]
         return outputs, num_tokens
+
+    def output(self, seq: Sequence) -> dict:
+        """Text and token ids exclude latent positions; the shadow tokens are those decoded at latent positions."""
+        return {"text": self.tokenizer.decode(seq.completion_token_ids), "token_ids": seq.completion_token_ids,
+                "num_latent_steps": seq.num_latent_tokens, "latent_shadow_token_ids": seq.latent_shadow_token_ids}
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -71,9 +77,7 @@ class LLMEngine:
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = self.run_until_finished(pbar)
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
-        return outputs
+        return [outputs[seq_id] for seq_id in sorted(outputs.keys())]
 
     def generate_groups(
         self,
@@ -88,9 +92,9 @@ class LLMEngine:
             sampling_params = [sampling_params] * len(groups)
         seq_ids = [self.add_group(prompts, sp) for prompts, sp in zip(groups, sampling_params)]
         outputs = self.run_until_finished(pbar)
-        return [[{"text": self.tokenizer.decode(outputs[i]), "token_ids": outputs[i]} for i in ids] for ids in seq_ids]
+        return [[outputs[i] for i in ids] for ids in seq_ids]
 
-    def run_until_finished(self, pbar) -> dict[int, list[int]]:
+    def run_until_finished(self, pbar) -> dict[int, dict]:
         outputs = {}
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
@@ -104,8 +108,8 @@ class LLMEngine:
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
             })
-            for seq_id, token_ids in output:
-                outputs[seq_id] = token_ids
+            for seq_id, out in output:
+                outputs[seq_id] = out
                 pbar.update(1)
         pbar.close()
         return outputs

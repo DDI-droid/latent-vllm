@@ -539,7 +539,7 @@ class EngineTests(unittest.TestCase):
     def expected(self, prompt, sp, p_eos):
         ids = FakeTokenizer().encode(prompt) if isinstance(prompt, str) else prompt
         out = expected_completion(ids, sp, p_eos)
-        return {"text": FakeTokenizer().decode(out), "token_ids": out}
+        return {"text": FakeTokenizer().decode(out), "token_ids": out, "num_latent_steps": 0, "latent_shadow_token_ids": []}
 
     def test_generate_matches_fake_model(self):
         for num_blocks in [64, 12]:    # roomy pool, then one that forces preemption

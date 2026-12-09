@@ -110,7 +110,9 @@ class BlockManager:
     def hash_blocks(self, seq: Sequence):
         start = seq.num_cached_tokens // self.block_size
         end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
-        if start == end: return
+        if seq.latent_steps:    # no block from the first latent position on is hashed, so none is ever shared
+            end = min(end, seq.num_prompt_tokens // self.block_size)
+        if start >= end: return
         h = self.blocks[seq.block_table[start - 1]].hash if start > 0 else -1
         for i in range(start, end):
             block = self.blocks[seq.block_table[i]]
