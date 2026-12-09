@@ -43,8 +43,12 @@ class LLMEngine:
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         self.add_group([prompt], sampling_params)
 
-    def add_group(self, prompts: list[str] | list[list[int]], sampling_params: SamplingParams) -> list[int]:
-        seqs = [Sequence(self.tokenizer.encode(p) if isinstance(p, str) else p, sampling_params) for p in prompts]
+    def add_group(self, prompts: list[str] | list[list[int]], sampling_params: SamplingParams | list[SamplingParams]) -> list[int]:
+        """sampling_params: shared by the streams, or one per stream."""
+        sps = sampling_params if isinstance(sampling_params, list) else [sampling_params] * len(prompts)
+        assert len(sps) == len(prompts)
+        assert not (any(sp.latent_steps for sp in sps) and self.ps), "latent steps need tensor_parallel_size 1"
+        seqs = [Sequence(self.tokenizer.encode(p) if isinstance(p, str) else p, sp) for p, sp in zip(prompts, sps)]
         self.scheduler.add_group(seqs)
         return [seq.seq_id for seq in seqs]
 
@@ -53,8 +57,13 @@ class LLMEngine:
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         finished_groups = self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for group in finished_groups for seq in group.seqs]
+        outputs = [(seq.seq_id, self.output(seq)) for group in finished_groups for seq in group.seqs]
         return outputs, num_tokens
+
+    def output(self, seq: Sequence) -> dict:
+        """Text and token ids exclude latent positions; the shadow tokens are those decoded at latent positions."""
+        return {"text": self.tokenizer.decode(seq.completion_token_ids), "token_ids": seq.completion_token_ids,
+                "num_latent_steps": seq.num_latent_tokens, "latent_shadow_token_ids": seq.latent_shadow_token_ids}
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -71,26 +80,24 @@ class LLMEngine:
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = self.run_until_finished(pbar)
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
-        return outputs
+        return [outputs[seq_id] for seq_id in sorted(outputs.keys())]
 
     def generate_groups(
         self,
         groups: list[list[str]] | list[list[list[int]]],
-        sampling_params: SamplingParams | list[SamplingParams],
+        sampling_params: SamplingParams | list[SamplingParams] | list[list[SamplingParams]],
         use_tqdm: bool = True,
     ) -> list[list[dict]]:
-        """Each group is the N stream prompts of one problem; sampling_params is shared or one per group.
-        Returns one list of outputs per group, in stream order."""
+        """Each group is the N stream prompts of one problem; sampling_params is shared, one per group, or one
+        list per group with one per stream. Returns one list of outputs per group, in stream order."""
         pbar = tqdm(total=sum(map(len, groups)), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(groups)
         seq_ids = [self.add_group(prompts, sp) for prompts, sp in zip(groups, sampling_params)]
         outputs = self.run_until_finished(pbar)
-        return [[{"text": self.tokenizer.decode(outputs[i]), "token_ids": outputs[i]} for i in ids] for ids in seq_ids]
+        return [[outputs[i] for i in ids] for ids in seq_ids]
 
-    def run_until_finished(self, pbar) -> dict[int, list[int]]:
+    def run_until_finished(self, pbar) -> dict[int, dict]:
         outputs = {}
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
@@ -104,8 +111,8 @@ class LLMEngine:
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
             })
-            for seq_id, token_ids in output:
-                outputs[seq_id] = token_ids
+            for seq_id, out in output:
+                outputs[seq_id] = out
                 pbar.update(1)
         pbar.close()
         return outputs

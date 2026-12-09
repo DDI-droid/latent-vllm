@@ -88,7 +88,7 @@ class Scheduler:
                 for seq in seqs:
                     seq.num_scheduled_tokens = 1
                     seq.is_prefill = False
-                    seq.decode_step = seq.num_completion_tokens
+                    seq.decode_step = seq.num_tokens - seq.num_prompt_tokens
                     self.block_manager.may_append(seq)
                 scheduled_seqs.extend(seqs)
                 scheduled_groups.append(group)
@@ -115,6 +115,9 @@ class Scheduler:
                 self.block_manager.allocate(s, num_cached_blocks)
 
     def preempt(self, group: SequenceGroup):
+        if any(seq.num_latent_tokens for seq in group.seqs):
+            raise RuntimeError("cannot preempt a sequence with latent positions: their KV cannot be recomputed from "
+                               "token ids. Give the KV cache more blocks or run fewer sequences at once.")
         # finished members go first, so their KV is rebuilt before the group can decode or finish
         for seq in reversed(sorted(group.seqs, key=lambda s: not s.is_finished)):
             if not seq.is_finished:
@@ -131,8 +134,8 @@ class Scheduler:
             seq.num_scheduled_tokens = 0
             if seq.is_finished or (is_prefill and seq.num_cached_tokens < seq.num_tokens):
                 continue
-            seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            sampled = seq.append_output(token_id)    # False for a latent step or a forced latent_suffix token
+            if (sampled and not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 if seq.group.is_finished:
                     finished_groups.append(seq.group)
