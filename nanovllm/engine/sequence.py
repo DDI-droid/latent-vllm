@@ -27,6 +27,8 @@ class Sequence:
         self.is_prefill = True
         self.block_table = []
         self.temperature = sampling_params.temperature
+        self.top_k = sampling_params.top_k
+        self.top_p = sampling_params.top_p
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
         self.group = None       # set by SequenceGroup
