@@ -27,8 +27,14 @@ class Sequence:
         self.is_prefill = True
         self.block_table = []
         self.temperature = sampling_params.temperature
+        self.top_k = sampling_params.top_k
+        self.top_p = sampling_params.top_p
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        self.group = None       # set by SequenceGroup
+        self.group_id = -1
+        self.stream_idx = 0
+        self.decode_step = 0    # k of the latest decode step: it made token k after the prefill token
 
     def __len__(self):
         return self.num_tokens
@@ -71,13 +77,37 @@ class Sequence:
 
     def __getstate__(self):
         last_state = self.last_token if not self.is_prefill else self.token_ids
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state)
+        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
+                self.group_id, self.stream_idx, self.decode_step, last_state)
 
     def __setstate__(self, state):
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state = state
+        (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table,
+         self.group_id, self.stream_idx, self.decode_step, last_state) = state
         if isinstance(last_state, list):
             self.token_ids = last_state
             self.last_token = self.token_ids[-1]
         else:
             self.token_ids = []
             self.last_token = last_state
+
+
+class SequenceGroup:
+    """The N streams of one problem: admitted, preempted and freed as a unit, decoded in lockstep."""
+    counter = count()
+
+    def __init__(self, seqs: list[Sequence]):
+        self.group_id = next(SequenceGroup.counter)
+        self.seqs = seqs
+        for stream_idx, seq in enumerate(seqs):
+            seq.group, seq.group_id, seq.stream_idx = self, self.group_id, stream_idx
+
+    def __len__(self):
+        return len(self.seqs)
+
+    @property
+    def is_finished(self):
+        return all(seq.is_finished for seq in self.seqs)
+
+    @property
+    def unfinished_seqs(self):
+        return [seq for seq in self.seqs if not seq.is_finished]

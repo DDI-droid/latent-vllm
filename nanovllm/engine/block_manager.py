@@ -1,5 +1,5 @@
 from collections import deque
-import xxhash
+import hashlib
 import numpy as np
 
 from nanovllm.engine.sequence import Sequence
@@ -34,11 +34,11 @@ class BlockManager:
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
-        h = xxhash.xxh64()
+        h = hashlib.blake2b(digest_size=8)
         if prefix != -1:
             h.update(prefix.to_bytes(8, "little"))
         h.update(np.array(token_ids).tobytes())
-        return h.intdigest()
+        return int.from_bytes(h.digest(), "little")
 
     def _allocate_block(self) -> int:
         block_id = self.free_block_ids.popleft()
@@ -55,7 +55,7 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
-    def can_allocate(self, seq: Sequence) -> int:
+    def can_allocate(self, seq: Sequence, num_reserved_blocks: int = 0) -> int:
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
@@ -68,7 +68,7 @@ class BlockManager:
             num_cached_blocks += 1
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
-        if len(self.free_block_ids) < num_new_blocks:
+        if len(self.free_block_ids) < num_new_blocks + num_reserved_blocks:
             return -1
         return num_cached_blocks
 
@@ -100,8 +100,8 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
-    def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+    def can_append(self, *seqs: Sequence) -> bool:
+        return len(self.free_block_ids) >= sum(len(seq) % self.block_size == 1 for seq in seqs)
 
     def may_append(self, seq: Sequence):
         if len(seq) % self.block_size == 1:
