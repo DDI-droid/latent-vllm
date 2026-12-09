@@ -43,9 +43,12 @@ class LLMEngine:
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         self.add_group([prompt], sampling_params)
 
-    def add_group(self, prompts: list[str] | list[list[int]], sampling_params: SamplingParams) -> list[int]:
-        assert not (sampling_params.latent_steps and self.ps), "latent steps need tensor_parallel_size 1"
-        seqs = [Sequence(self.tokenizer.encode(p) if isinstance(p, str) else p, sampling_params) for p in prompts]
+    def add_group(self, prompts: list[str] | list[list[int]], sampling_params: SamplingParams | list[SamplingParams]) -> list[int]:
+        """sampling_params: shared by the streams, or one per stream."""
+        sps = sampling_params if isinstance(sampling_params, list) else [sampling_params] * len(prompts)
+        assert len(sps) == len(prompts)
+        assert not (any(sp.latent_steps for sp in sps) and self.ps), "latent steps need tensor_parallel_size 1"
+        seqs = [Sequence(self.tokenizer.encode(p) if isinstance(p, str) else p, sp) for p, sp in zip(prompts, sps)]
         self.scheduler.add_group(seqs)
         return [seq.seq_id for seq in seqs]
 
@@ -82,11 +85,11 @@ class LLMEngine:
     def generate_groups(
         self,
         groups: list[list[str]] | list[list[list[int]]],
-        sampling_params: SamplingParams | list[SamplingParams],
+        sampling_params: SamplingParams | list[SamplingParams] | list[list[SamplingParams]],
         use_tqdm: bool = True,
     ) -> list[list[dict]]:
-        """Each group is the N stream prompts of one problem; sampling_params is shared or one per group.
-        Returns one list of outputs per group, in stream order."""
+        """Each group is the N stream prompts of one problem; sampling_params is shared, one per group, or one
+        list per group with one per stream. Returns one list of outputs per group, in stream order."""
         pbar = tqdm(total=sum(map(len, groups)), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(groups)

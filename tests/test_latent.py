@@ -227,35 +227,25 @@ class LatentRandomWorkloadTests(unittest.TestCase):
             self.assertGreater(totals[key], 0, f"random workloads never exercised: {key}")
 
     def test_groups_with_different_latent_steps_per_stream(self):
-        """Streams of one group with different latent settings: built by hand, since add_group takes one
-        SamplingParams. All members must still decode position k in the same step."""
+        """generate_groups with one SamplingParams per stream: members with different latent settings must
+        still decode position k in the same step, and return together."""
         for w in range(NUM_WORKLOADS // 5):
             rng = random.Random(20000 + w)
-            config = base.make_config(4, 4096, 16, rng.choice([3, 64]))
             runner = FakeLatentRunner(0.1)
-            engine = make_engine(config, runner)
-            groups = []
+            engine = make_engine(base.make_config(4, 4096, 16, rng.choice([3, 64])), runner)
+            groups, sps = [], []
             for _ in range(rng.randint(1, 4)):
-                streams = [([rng.randrange(1, VOCAB) for _ in range(rng.randint(1, 9))], random_latent_sp(rng))
-                           for _ in range(rng.randint(2, 4))]
-                engine.scheduler.add_group([Sequence(p, sp) for p, sp in streams])
-                groups.append(streams)
-            seqs = list(engine.scheduler.waiting)
-            outputs, steps = {}, 0
-            while not engine.is_finished():
-                out, _ = engine.step()
-                outputs.update(out)
-                check_state(self, engine, [q for q in seqs if not q.is_finished])
-                steps += 1
+                n = rng.randint(2, 4)
+                groups.append([[rng.randrange(1, VOCAB) for _ in range(rng.randint(1, 9))] for _ in range(n)])
+                sps.append([random_latent_sp(rng) for _ in range(n)])
+            outputs = engine.generate_groups(groups, sps, use_tqdm=False)
             check_lockstep(self, runner)
             self.assertFalse(runner.latent_inputs)
-            it = iter(seqs)
-            for streams in groups:
-                for prompt, sp in streams:
-                    out = outputs[next(it).seq_id]
-                    text, num_latent, shadow = expected_latent(prompt, sp, 0.1)
+            self.assertEqual(len(engine.scheduler.block_manager.free_block_ids), 4096)
+            for prompts, group_sps, outs in zip(groups, sps, outputs):
+                for prompt, sp, out in zip(prompts, group_sps, outs):
                     self.assertEqual((out["token_ids"], out["num_latent_steps"], out["latent_shadow_token_ids"]),
-                                     (text, num_latent, shadow))
+                                     expected_latent(prompt, sp, 0.1))
 
 
 class LatentBookkeepingTests(unittest.TestCase):
