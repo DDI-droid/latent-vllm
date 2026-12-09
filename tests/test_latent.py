@@ -71,14 +71,15 @@ def expected_latent(prompt, sp, p_eos, script=None):
 
 
 class FakeLatentRunner:
-    """ModelRunner.run's contract: a row whose last token is LATENT_TOKEN takes the stored realigned hidden state
-    as input; a row in latent mode stores its hidden state for its next step (not after a non-final prefill chunk)
-    and is sampled only if it has latent_until; a sampled latent_until token is not stored. With a script, the token decided at the position
-    after k inputs past the prompt is script[k]."""
+    """ModelRunner.run's contract: a row in latent mode stores its (realigned) hidden state at latent_buf[block
+    of its last computed position]; a row whose last token is LATENT_TOKEN reads latent_buf[block of its previous
+    position]; rows in latent mode are sampled only if they have latent_until. Every stored value is tagged with
+    the sequence and position that produced it, so a collision or a stale read fails. With a script, the token
+    decided at the position after k inputs past the prompt is script[k]."""
 
     def __init__(self, p_eos=0.0, script=None):
         self.p_eos, self.script = p_eos, script
-        self.latent_inputs = {}
+        self.latent_buf = {}            # block id -> (seq_id, position, hidden state)
         self.fed = defaultdict(list)    # seq_id -> latent inputs consumed, in order
         self.decode_batches = []        # per decode step: (group id, stream, k, mode of the row's input)
         self.decode_inputs = defaultdict(list)    # seq_id -> input of each decode step
@@ -94,7 +95,9 @@ class FakeLatentRunner:
             else:
                 assert end == len(seq) and seq.num_scheduled_tokens == 1
                 if seq.last_token == LATENT_TOKEN:
-                    self.fed[seq.seq_id].append(self.latent_inputs.pop(seq.seq_id))
+                    owner, pos, h = self.latent_buf[seq.block_table[(len(seq) - 2) // Sequence.block_size]]
+                    assert (owner, pos) == (seq.seq_id, len(seq) - 2), "latent input from another sequence or position"
+                    self.fed[seq.seq_id].append(h)
                     mode = "latent"
                 elif seq.num_forced_tokens and seq.num_completion_tokens == seq.num_forced_tokens:
                     mode = "forced"
@@ -111,8 +114,8 @@ class FakeLatentRunner:
                 token_id = self.script[end - seq.num_prompt_tokens] if self.script else model_token(h, self.p_eos)
             else:
                 token_id = LATENT_TOKEN
-            if seq.in_latent_mode and token_id not in seq.latent_until and end == len(seq):
-                self.latent_inputs[seq.seq_id] = h
+            if seq.in_latent_mode:
+                self.latent_buf[seq.block_table[(end - 1) // Sequence.block_size]] = (seq.seq_id, end - 1, h)
             token_ids.append(token_id)
         if not is_prefill:
             self.decode_batches.append(batch)
@@ -164,7 +167,6 @@ def run_engine(test, engine, groups):
         steps += 1
         assert steps < 100_000
     test.assertEqual(len(engine.scheduler.block_manager.free_block_ids), len(engine.scheduler.block_manager.blocks))
-    test.assertFalse(engine.model_runner.latent_inputs, "every stored latent input is consumed")
     return [[outputs[i] for i in g] for g in ids], seqs
 
 
@@ -240,7 +242,6 @@ class LatentRandomWorkloadTests(unittest.TestCase):
                 sps.append([random_latent_sp(rng) for _ in range(n)])
             outputs = engine.generate_groups(groups, sps, use_tqdm=False)
             check_lockstep(self, runner)
-            self.assertFalse(runner.latent_inputs)
             self.assertEqual(len(engine.scheduler.block_manager.free_block_ids), 4096)
             for prompts, group_sps, outs in zip(groups, sps, outputs):
                 for prompt, sp, out in zip(prompts, group_sps, outs):
