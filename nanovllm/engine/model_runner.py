@@ -203,7 +203,10 @@ class ModelRunner:
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        latent_out = torch.tensor(latent_out, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        if max(latent_out) >= 0:
+            latent_out = torch.tensor(latent_out, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        else:    # no sequence in latent mode (also the warmup, which runs before latent_buf exists)
+            latent_out = None
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions, None, latent_out
 
@@ -243,11 +246,12 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool,
-                  latent_in: torch.Tensor | None, latent_out: torch.Tensor) -> torch.Tensor:
+                  latent_in: torch.Tensor | None, latent_out: torch.Tensor | None) -> torch.Tensor:
         """Returns the post-norm hidden state of the last position of each sequence."""
         if is_prefill:
             hidden_states = self.model(input_ids, positions)[get_context().cu_seqlens_q[1:] - 1]
-            self.store_latent(hidden_states, latent_out)
+            if latent_out is not None:
+                self.store_latent(hidden_states, latent_out)
             return hidden_states
         if self.enforce_eager or input_ids.size(0) > 512:
             return self.forward_decode(input_ids, positions, latent_in, latent_out)
